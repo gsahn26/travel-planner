@@ -41,7 +41,8 @@ class DayPlan(BaseModel):
 class Plan(BaseModel):
     themes: list[str] = Field(
         description="날짜별 여행 테마. 1일차부터 순서대로, 서로 겹치지 않게. "
-                    "각 항목은 20자 이내의 짧은 문구 (예: '해운대와 광안리 바다 산책')"
+                    "각 항목은 20자 이내의 짧은 문구 (예: '해운대와 광안리 바다 산책'). "
+                    "'1일차' 같은 날짜 표시는 붙이지 말 것"
     )
 
 
@@ -170,9 +171,16 @@ def orchestrator(state: State) -> dict:
     themes = planner.invoke(prompt).themes
     if len(themes) < state["days"]:
         raise ValueError(f"테마가 {len(themes)}개뿐입니다 (필요: {state['days']}개). 다시 실행해 보세요.")
-    # 모델이 길게 쓰는 경우가 있어 ':' 앞의 짧은 제목만 쓰고 길이도 자른다
-    themes = [t.split(":")[0].strip()[:25] for t in themes[: state["days"]]]
+    themes = [clean_theme(t) for t in themes[: state["days"]]]
     return {"themes": themes}
+
+
+def clean_theme(t: str) -> str:
+    """모델이 '1일차: 안중 식물원 산책'이나 '안중 식물원 산책: 긴 설명'처럼 써도 짧은 테마만 남긴다.
+    앞에 붙은 '1일차', 'Day 1' 같은 날짜 표시는 먼저 떼어 낸다 (안 떼면 ':' 앞의 '1일차'만 남는다)."""
+    body = re.sub(r"^\s*(\d+\s*일\s*차|day\s*\d+)\s*[:：\-–.)]?\s*", "", t, flags=re.IGNORECASE)
+    short = body.split(":")[0].strip() or body.strip() or t.strip()
+    return short[:25]
 
 
 def assign_workers(state: State) -> list[Send]:
