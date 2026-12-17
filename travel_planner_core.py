@@ -4,12 +4,12 @@ step3.py 와 같은 구조(오케스트레이터 -> 워커 x 일수 -> 합치기
   1) 워커의 답을 '글'이 아니라 구조화된 데이터(시간대, 장소 이름, 설명)로 받는다.
   2) 카카오 검색 결과의 좌표(위도, 경도)를 기억해 두었다가, 일정에 쓴 장소와 이름으로 짝지어 지도에 쓴다.
 """
-import math
 import operator
 import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import quote
 from typing import Annotated, Literal, TypedDict
 
 import requests
@@ -358,75 +358,53 @@ def suggest_alternatives(slot: dict, day_slots: list[dict], used_keys: set[str],
     return candidates
 
 
-# ---------- Google 평점·리뷰 수 ----------
-# 카카오 장소 API에는 평점이 없어서 Google Places API(New) 의 Text Search 로 같은 장소를 찾아 붙인다.
-# GOOGLE_MAPS_API_KEY 가 없으면 아무것도 하지 않는다 (평점 없이도 앱은 그대로 동작).
-_RATING_CACHE: dict[str, dict] = {}
-MATCH_DISTANCE_M = 300   # Google 결과가 카카오 좌표에서 이 거리 안일 때만 같은 장소로 본다
+# ---------- 블로그 후기 수 (카카오 다음 블로그 검색) ----------
+# 카카오·네이버 공식 API에는 별점이 없다. 대신 '지역 + 가게 이름'으로 블로그 글이 몇 개인지 세서
+# 얼마나 알려진 곳인지 가늠한다. 지금 쓰는 카카오 REST 키로 그대로 된다 (새 키·결제 필요 없음).
+_REVIEW_CACHE: dict[str, dict] = {}
 
 
-def _distance_m(lat1, lng1, lat2, lng2) -> float:
-    r = 6371000
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp, dl = p2 - p1, math.radians(lng2 - lng1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.asin(math.sqrt(a))
+def region_of(address: str) -> str:
+    """'경기 평택시 안중읍 송담1로 159' -> '평택'. 흔한 가게 이름이 다른 동네 글과 섞이지 않게 붙인다."""
+    parts = address.split()
+    if len(parts) >= 2:
+        return re.sub(r"(특별자치시|특별자치도|광역시|특별시|시|군|구)$", "", parts[1]) or parts[1]
+    return parts[0] if parts else ""
 
 
-def google_rating(name: str, address: str, lat: float | None, lng: float | None) -> dict:
-    """{'rating': 4.3, 'count': 128, 'url': ...} 또는 찾지 못하면 {}."""
-    key = os.environ.get("GOOGLE_MAPS_API_KEY")
-    if not key:
-        return {}
-    cache_key = f"{_norm(name)}|{lat}|{lng}"
-    if cache_key in _RATING_CACHE:
-        return _RATING_CACHE[cache_key]
-
-    body = {"textQuery": f"{name} {address}".strip(), "languageCode": "ko", "maxResultCount": 3}
-    if lat is not None:
-        body["locationBias"] = {"circle": {"center": {"latitude": lat, "longitude": lng}, "radius": 1000.0}}
+def blog_reviews(name: str, address: str) -> dict:
+    """{'count': 1234, 'url': 다음 블로그 검색 링크} 또는 실패하면 {}."""
+    query = f"{region_of(address)} {name}".strip()
+    if query in _REVIEW_CACHE:
+        return _REVIEW_CACHE[query]
     try:
-        r = requests.post(
-            "https://places.googleapis.com/v1/places:searchText",
-            headers={
-                "X-Goog-Api-Key": key,
-                # 필요한 칸만 요청한다 (요청한 칸에 따라 요금이 정해진다)
-                "X-Goog-FieldMask": "places.displayName,places.location,places.rating,"
-                                    "places.userRatingCount,places.googleMapsUri",
-            },
-            json=body,
+        r = requests.get(
+            "https://dapi.kakao.com/v2/search/blog",
+            headers={"Authorization": f"KakaoAK {os.environ['KAKAO_REST_API_KEY']}"},
+            params={"query": query, "size": 1},
             timeout=10,
         )
         r.raise_for_status()
-        places = r.json().get("places", [])
+        count = int(r.json().get("meta", {}).get("total_count", 0))
     except Exception as e:
-        print(f"   [Google 평점 실패] {name}: {e}")
+        print(f"   [블로그 후기 수 실패] {query}: {e}")
         return {}   # 실패는 캐시하지 않는다 (다음에 다시 시도)
-
-    found = {}
-    for p in places:
-        loc = p.get("location", {})
-        if lat is not None and "latitude" in loc:
-            if _distance_m(lat, lng, loc["latitude"], loc["longitude"]) > MATCH_DISTANCE_M:
-                continue   # 이름은 비슷해도 다른 동네의 같은 이름 가게일 수 있다
-        found = {"rating": p.get("rating"), "count": p.get("userRatingCount", 0),
-                 "url": p.get("googleMapsUri", "")}
-        break
-    _RATING_CACHE[cache_key] = found
+    found = {"count": count, "url": "https://search.daum.net/search?w=blog&q=" + quote(query)}
+    _REVIEW_CACHE[query] = found
     return found
 
 
-def add_ratings(slots: list[dict]) -> None:
-    """slot 마다 rating / rating_count / google_url 을 채운다. 여러 곳을 동시에 조회한다."""
-    todo = [s for s in slots if "rating" not in s]
-    if not todo or not os.environ.get("GOOGLE_MAPS_API_KEY"):
+def add_reviews(slots: list[dict]) -> None:
+    """slot 마다 review_count / review_url 을 채운다. 여러 곳을 동시에 조회한다.
+    조회에 실패한 곳은 review_count 를 None 으로 둔다."""
+    todo = [s for s in slots if "review_count" not in s]
+    if not todo:
         return
     with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(lambda s: google_rating(s["name"], s.get("address", ""), s.get("lat"), s.get("lng")), todo))
-    for s, g in zip(todo, results):
-        s["rating"] = g.get("rating")
-        s["rating_count"] = g.get("count", 0)
-        s["google_url"] = g.get("url", "")
+        results = list(pool.map(lambda s: blog_reviews(s["name"], s.get("address", "")), todo))
+    for s, b in zip(todo, results):
+        s["review_count"] = b.get("count")
+        s["review_url"] = b.get("url", "")
 
 
 def run_planner(city: str, days: int) -> list[dict]:
