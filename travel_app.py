@@ -130,6 +130,7 @@ def main():
             try:
                 st.session_state["result"] = run_planner(city.strip(), days)
                 st.session_state["title"] = f"{city.strip()} {days}일"
+                st.session_state["view"] = "전체 지도"   # 새 일정은 전체 지도부터 (날짜 수가 줄어도 안전)
             except Exception as e:
                 st.session_state.pop("result", None)
                 st.error(f"일정을 만들지 못했습니다: {e}")
@@ -140,17 +141,19 @@ def main():
         return
 
     st.success(f"{st.session_state['title']} 일정 완성 · 워커 {len(result)}개가 실행되었습니다")
-    tabs = st.tabs(["전체 지도"] + [f"{d['day']}일차" for d in result])
-    with tabs[0]:
+    # st.tabs 는 모든 탭을 한꺼번에 그리고 안 보이는 탭은 숨겨 두는데, 숨겨진 채 그려진 지도는
+    # 크기를 0으로 알아 회색으로 비거나 엉뚱하게 확대된다. 그래서 고른 화면 하나만 그린다.
+    views = ["전체 지도"] + [f"{d['day']}일차" for d in result]
+    view = st.radio("보기", views, horizontal=True, label_visibility="collapsed", key="view")
+    if view == "전체 지도" or view not in views:
         m = make_map(result, width_px=1100, height_px=520)
         if m is None:
             st.info("지도에 표시할 장소가 없습니다.")
         else:
             st_folium(m, height=520, use_container_width=True, returned_objects=[], key="map_all")
             st.caption("색깔은 날짜, 번호는 그날의 방문 순서입니다. 마커를 누르면 카카오맵 링크가 나옵니다.")
-    for tab, d in zip(tabs[1:], result):
-        with tab:
-            show_day(d)
+    else:
+        show_day(result[views.index(view) - 1])
 
 
 main()
