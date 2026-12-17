@@ -3,6 +3,7 @@
 실행:  streamlit run travel_app.py
 필요:  pip install streamlit folium streamlit-folium
 """
+import hashlib
 import html
 import math
 import os
@@ -31,6 +32,13 @@ def zoom_for(points: list[tuple[float, float]], width_px: int, height_px: int) -
     margin = 0.8  # 가장자리 마커가 잘리지 않게 여유를 둔다
     z = min(math.log2(width_px * margin / 256 / lng_span), math.log2(height_px * margin / 256 / lat_span))
     return max(3, min(15, math.floor(z)))
+
+
+def places_sig(days_data: list[dict]) -> str:
+    """일정 장소가 바뀌면 달라지는 짧은 표식. 지도 key 에 넣어서, 장소를 바꾸면 지도를 새로 그리게 한다
+    (st_folium 은 key 가 같으면 처음 그린 지도를 그대로 둔다)."""
+    names = "|".join(s["name"] for d in days_data for s in d["slots"])
+    return hashlib.md5(names.encode()).hexdigest()[:8]
 
 
 def make_map(days_data: list[dict], only_day: int | None = None, width_px: int = 700, height_px: int = 460):
@@ -142,7 +150,7 @@ def show_day(d: dict):
             else:
                 st.warning("일정 장소의 좌표를 찾지 못했습니다. 모델이 쓴 장소 이름이 검색 결과와 달랐을 수 있습니다.")
         else:
-            st_folium(m, height=460, use_container_width=True, returned_objects=[], key=f"map_day_{d['day']}")
+            st_folium(m, height=460, use_container_width=True, returned_objects=[], key=f"map_day_{d['day']}_{places_sig([d])}")
 
 
 def main():
@@ -195,7 +203,7 @@ def main():
         if m is None:
             st.info("지도에 표시할 장소가 없습니다.")
         else:
-            st_folium(m, height=520, use_container_width=True, returned_objects=[], key="map_all")
+            st_folium(m, height=520, use_container_width=True, returned_objects=[], key=f"map_all_{places_sig(result)}")
             st.caption("색깔은 날짜, 번호는 그날의 방문 순서입니다. 마커를 누르면 카카오맵 링크가 나옵니다.")
     else:
         show_day(result[views.index(view) - 1])
