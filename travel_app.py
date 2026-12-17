@@ -76,15 +76,58 @@ def make_map(days_data: list[dict], only_day: int | None = None, width_px: int =
     return m
 
 
+def swap_slot(day_no: int, slot_idx: int):
+    """'다른 곳' 버튼: 이 장소를 근처의 다른 후보로 바꾼다. 거절한 곳은 기억해 두고 다시 내놓지 않는다."""
+    from travel_planner_core import _norm, place_key, suggest_alternatives
+
+    result = st.session_state["result"]
+    day = next(d for d in result if d["day"] == day_no)
+    old = day["slots"][slot_idx]
+    rejected = set(old.get("rejected", [])) | {_norm(old["name"])}
+    # 일정에 이미 있는 곳: 좌표와 이름 둘 다로 알아본다
+    used = {place_key(s) for d in result for s in d["slots"]} | {_norm(s["name"]) for d in result for s in d["slots"]}
+
+    # 한 번 찾아 둔 후보가 남아 있으면 그걸 쓰고(빠름, 검색 비용 없음), 없으면 새로 찾는다
+    alts = [p for p in old.get("alternatives", [])
+            if place_key(p) not in used and _norm(p["name"]) not in used and _norm(p["name"]) not in rejected]
+    if not alts:
+        try:
+            alts = suggest_alternatives(old, day["slots"], used, rejected)
+        except Exception as e:
+            st.session_state["swap_msg"] = f"후보를 찾지 못했습니다: {e}"
+            return
+    if not alts:
+        st.session_state["swap_msg"] = f"{old['time']} 근처에서 더 추천할 곳이 없어요."
+        return
+
+    new = alts[0]
+    day["slots"][slot_idx] = {
+        "time": old["time"],
+        "name": new["name"],
+        "description": new["description"],
+        "address": new["address"],
+        "url": new["url"],
+        "category": new["category"],
+        "lat": new["lat"],
+        "lng": new["lng"],
+        "rejected": sorted(rejected),
+        "alternatives": alts[1:],
+    }
+    st.session_state["swap_msg"] = f"{old['name']} → {new['name']} 으로 바꿨어요."
+
+
 def show_day(d: dict):
     left, right = st.columns([2, 3])
     with left:
         st.markdown(f"#### {d['day']}일차 · {d['theme']}")
         if d["error"]:
             st.error(d["error"])
-        for s in d["slots"]:
+        for i, s in enumerate(d["slots"]):
             name = f"[{s['name']}]({s['url']})" if s["url"] else s["name"]
-            st.markdown(f"**{TIME_ICON.get(s['time'], '')} {s['time']}** · {name}")
+            title_col, btn_col = st.columns([4, 1.3], vertical_alignment="center")
+            title_col.markdown(f"**{TIME_ICON.get(s['time'], '')} {s['time']}** · {name}")
+            btn_col.button("🔄 다른 곳", key=f"swap_{d['day']}_{i}", on_click=swap_slot, args=(d["day"], i),
+                           help="근처의 다른 곳으로 바꿉니다 (식당이면 다른 종류 먼저)")
             st.caption(f"{s['description']}  \n{s['address']}")
             if s["lat"] is None:
                 st.caption("⚠️ 좌표를 찾지 못해 지도에는 표시되지 않았습니다.")
@@ -141,6 +184,8 @@ def main():
         return
 
     st.success(f"{st.session_state['title']} 일정 완성 · 워커 {len(result)}개가 실행되었습니다")
+    if msg := st.session_state.pop("swap_msg", None):
+        st.toast(msg)
     # st.tabs 는 모든 탭을 한꺼번에 그리고 안 보이는 탭은 숨겨 두는데, 숨겨진 채 그려진 지도는
     # 크기를 0으로 알아 회색으로 비거나 엉뚱하게 확대된다. 그래서 고른 화면 하나만 그린다.
     views = ["전체 지도"] + [f"{d['day']}일차" for d in result]

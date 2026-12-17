@@ -221,6 +221,7 @@ def make_day(city: str, day_no: int, theme: str, other_themes: list[str], exclud
                 "description": s.description,
                 "address": info.get("address", ""),
                 "url": info.get("url", ""),
+                "category": info.get("category", ""),
                 "lat": info.get("lat"),
                 "lng": info.get("lng"),
             })
@@ -274,6 +275,85 @@ builder.add_conditional_edges("orchestrator", assign_workers, ["worker"])
 builder.add_edge("worker", "combine")
 builder.add_edge("combine", END)
 graph = builder.compile()
+
+
+# ---------- 마음에 안 드는 장소를 근처의 다른 곳으로 바꾸기 (앱의 '다른 곳 추천' 버튼) ----------
+# 일정 전체를 다시 만들면 모델이 같은 검색어로 같은 곳을 또 고르기 쉽다.
+# 그래서 바꿀 장소 하나만, 카카오 '카테고리 검색'으로 그 근처의 같은 종류(식당/볼거리) 장소를 찾아 바꾼다.
+# 모델을 부르지 않으므로 빠르고 비용이 들지 않는다.
+CATEGORY_BY_TIME = {
+    "점심": ["FD6"],                 # 음식점
+    "저녁": ["FD6"],
+    "오전": ["AT4", "CT1", "CE7"],   # 관광명소, 문화시설, 카페
+    "오후": ["AT4", "CT1", "CE7"],
+}
+
+
+def _kind(category: str) -> str:
+    """'음식점 > 한식 > 해장국' -> '해장국'. 같은 종류인지 비교할 때 쓴다."""
+    parts = [p.strip() for p in category.split(">") if p.strip()]
+    return parts[-1] if parts else ""
+
+
+def short_category(category: str) -> str:
+    """'음식점 > 한식 > 해장국' -> '한식 · 해장국' (화면 설명용)."""
+    parts = [p.strip() for p in category.split(">") if p.strip()]
+    return " · ".join(parts[1:] or parts)
+
+
+def search_category(code: str, lat: float, lng: float, radius: int = 5000) -> list[dict]:
+    """카카오 카테고리 검색: (lat, lng) 근처의 해당 종류 장소를 가까운 순서로 최대 15곳."""
+    r = requests.get(
+        "https://dapi.kakao.com/v2/local/search/category.json",
+        headers={"Authorization": f"KakaoAK {os.environ['KAKAO_REST_API_KEY']}"},
+        params={"category_group_code": code, "x": lng, "y": lat, "radius": radius, "sort": "distance", "size": 15},
+        timeout=10,
+    )
+    r.raise_for_status()
+    out = []
+    for d in r.json().get("documents", []):
+        out.append({
+            "name": d["place_name"],
+            "address": d.get("road_address_name") or d.get("address_name", ""),
+            "url": d.get("place_url", ""),
+            "category": d.get("category_name", ""),
+            "lat": float(d["y"]),
+            "lng": float(d["x"]),
+        })
+    return out
+
+
+def suggest_alternatives(slot: dict, day_slots: list[dict], used_keys: set[str], rejected: set[str]) -> list[dict]:
+    """slot 을 대신할 근처 후보를 좋은 순서로 돌려준다.
+    - used_keys: 이미 일정(모든 날짜)에 들어간 곳의 place_key 와 띄어쓰기 뺀 이름. 여기 있으면 뺀다.
+    - 전에 거절한 곳(rejected, 띄어쓰기 뺀 이름)도 뺀다.
+    - 식당이면 지금과 '다른 종류'(예: 해장국이 아닌 곳)를 앞에 둔다."""
+    # 기준 위치: 바꿀 장소의 좌표, 없으면 그날 다른 장소들의 가운데
+    if slot.get("lat") is not None:
+        lat, lng = slot["lat"], slot["lng"]
+    else:
+        pts = [(s["lat"], s["lng"]) for s in day_slots if s.get("lat") is not None]
+        if not pts:
+            return []
+        lat, lng = sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
+
+    found: list[dict] = []
+    for code in CATEGORY_BY_TIME.get(slot["time"], ["AT4", "CT1", "CE7"]):
+        found += search_category(code, lat, lng)
+
+    current_kind = _kind(slot.get("category", ""))
+    seen, candidates = set(), []
+    for p in found:
+        key = place_key(p)
+        if key in used_keys or _norm(p["name"]) in used_keys or key in seen or _norm(p["name"]) in rejected:
+            continue
+        seen.add(key)
+        candidates.append(p)
+    # 다른 종류를 먼저, 같은 종류는 뒤로 (안정 정렬이라 가까운 순서는 유지된다)
+    candidates.sort(key=lambda p: current_kind != "" and _kind(p["category"]) == current_kind)
+    for p in candidates:
+        p["description"] = f"{short_category(p['category'])} · 다시 추천받은 곳"
+    return candidates
 
 
 def run_planner(city: str, days: int) -> list[dict]:
