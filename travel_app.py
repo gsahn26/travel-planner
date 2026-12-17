@@ -4,6 +4,7 @@
 필요:  pip install streamlit folium streamlit-folium
 """
 import html
+import math
 import os
 
 import folium
@@ -14,20 +15,35 @@ COLORS = ["#E5484D", "#3E63DD", "#30A46C", "#8E4EC6", "#F76B15", "#12A594", "#D6
 TIME_ICON = {"오전": "🌅", "점심": "🍚", "오후": "☀️", "저녁": "🌙"}
 
 
-def make_map(days_data: list[dict], only_day: int | None = None):
+def zoom_for(points: list[tuple[float, float]], width_px: int, height_px: int) -> int:
+    """장소들이 지도 한 화면에 다 들어오는 확대 수준을 계산한다.
+    fit_bounds 는 숨겨진 탭 안에서 그려질 때 지도 크기를 0으로 알아 최대로 확대해 버리므로 쓰지 않는다."""
+    if len(points) < 2:
+        return 15
+    lats = [p[0] for p in points]
+    lngs = [p[1] for p in points]
+
+    def merc(lat):  # 위도를 지도(메르카토르) 위의 세로 위치로 바꾼다
+        return math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+
+    lng_span = max(max(lngs) - min(lngs), 1e-6) / 360
+    lat_span = max(merc(max(lats)) - merc(min(lats)), 1e-6) / (2 * math.pi)
+    margin = 0.8  # 가장자리 마커가 잘리지 않게 여유를 둔다
+    z = min(math.log2(width_px * margin / 256 / lng_span), math.log2(height_px * margin / 256 / lat_span))
+    return max(3, min(15, math.floor(z)))
+
+
+def make_map(days_data: list[dict], only_day: int | None = None, width_px: int = 700, height_px: int = 460):
     """일정에 들어간 장소를 번호 마커로 찍고, 같은 날 장소는 선으로 잇는다."""
     selected = [d for d in days_data if only_day is None or d["day"] == only_day]
     points = [(s["lat"], s["lng"]) for d in selected for s in d["slots"] if s["lat"] is not None]
     if not points:
         return None
 
-    center = (sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points))
-    m = folium.Map(location=center, zoom_start=12, control_scale=True)
-    if len(points) > 1:
-        m.fit_bounds(points, padding=(30, 30))
-    else:
-        m.location = center
-        m.options["zoom"] = 15
+    lats = [p[0] for p in points]
+    lngs = [p[1] for p in points]
+    center = ((min(lats) + max(lats)) / 2, (min(lngs) + max(lngs)) / 2)
+    m = folium.Map(location=center, zoom_start=zoom_for(points, width_px, height_px), control_scale=True)
 
     for d in selected:
         color = COLORS[(d["day"] - 1) % len(COLORS)]
@@ -126,7 +142,7 @@ def main():
     st.success(f"{st.session_state['title']} 일정 완성 · 워커 {len(result)}개가 실행되었습니다")
     tabs = st.tabs(["전체 지도"] + [f"{d['day']}일차" for d in result])
     with tabs[0]:
-        m = make_map(result)
+        m = make_map(result, width_px=1100, height_px=520)
         if m is None:
             st.info("지도에 표시할 장소가 없습니다.")
         else:
