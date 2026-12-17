@@ -86,7 +86,7 @@ def make_map(days_data: list[dict], only_day: int | None = None, width_px: int =
 
 def swap_slot(day_no: int, slot_idx: int):
     """'다른 곳' 버튼: 이 장소를 근처의 다른 후보로 바꾼다. 거절한 곳은 기억해 두고 다시 내놓지 않는다."""
-    from travel_planner_core import _norm, place_key, suggest_alternatives
+    from travel_planner_core import _norm, add_ratings, place_key, suggest_alternatives
 
     result = st.session_state["result"]
     day = next(d for d in result if d["day"] == day_no)
@@ -121,7 +121,22 @@ def swap_slot(day_no: int, slot_idx: int):
         "rejected": sorted(rejected),
         "alternatives": alts[1:],
     }
+    add_ratings([day["slots"][slot_idx]])
     st.session_state["swap_msg"] = f"{old['name']} → {new['name']} 으로 바꿨어요."
+
+
+def rating_text(s: dict) -> str:
+    """'  \n⭐ 4.3 · 리뷰 128개 (Google)' 처럼 붙일 글. 조회를 안 했으면(키 없음) 빈 글."""
+    if "rating" not in s:
+        return ""
+    if s["rating"] is None:
+        return "  \nGoogle 평점 정보 없음"
+    text = f"⭐ {s['rating']:.1f} · 리뷰 {s['rating_count']:,}개"
+    if s.get("google_url"):
+        text = f"[{text} (Google)]({s['google_url']})"
+    else:
+        text += " (Google)"
+    return "  \n" + text
 
 
 def show_day(d: dict):
@@ -136,7 +151,7 @@ def show_day(d: dict):
             title_col.markdown(f"**{TIME_ICON.get(s['time'], '')} {s['time']}** · {name}")
             btn_col.button("🔄 다른 곳", key=f"swap_{d['day']}_{i}", on_click=swap_slot, args=(d["day"], i),
                            help="근처의 다른 곳으로 바꿉니다 (식당이면 다른 종류 먼저)")
-            st.caption(f"{s['description']}  \n{s['address']}")
+            st.caption(f"{s['description']}  \n{s['address']}" + rating_text(s))
             if s["lat"] is None:
                 st.caption("⚠️ 좌표를 찾지 못해 지도에는 표시되지 않았습니다.")
     with right:
@@ -169,6 +184,11 @@ def main():
                 value = st.text_input(label, type="password", key=name)
                 if value:
                     os.environ[name] = value
+        # Google 키는 선택: 있으면 평점·리뷰 수를 보여 주고, 없어도 일정은 만들 수 있다
+        if not os.environ.get("GOOGLE_MAPS_API_KEY"):
+            value = st.text_input("Google Maps API 키 (선택, 평점용)", type="password", key="GOOGLE_MAPS_API_KEY")
+            if value:
+                os.environ["GOOGLE_MAPS_API_KEY"] = value
         keys_ok = all(os.environ.get(n) for n in ("OPENAI_API_KEY", "KAKAO_REST_API_KEY"))
         run = st.button("일정 만들기", type="primary", disabled=not keys_ok or not city.strip())
         if not keys_ok:
@@ -179,7 +199,10 @@ def main():
 
         with st.spinner(f"{city} {days}일 일정을 만드는 중... (워커 {days}개가 동시에 일하고 있어요)"):
             try:
-                st.session_state["result"] = run_planner(city.strip(), days)
+                result = run_planner(city.strip(), days)
+                from travel_planner_core import add_ratings
+                add_ratings([s for d in result for s in d["slots"]])   # Google 키가 없으면 그냥 넘어간다
+                st.session_state["result"] = result
                 st.session_state["title"] = f"{city.strip()} {days}일"
                 st.session_state["view"] = "전체 지도"   # 새 일정은 전체 지도부터 (날짜 수가 줄어도 안전)
             except Exception as e:
