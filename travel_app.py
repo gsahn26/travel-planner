@@ -1,0 +1,140 @@
+"""여행 일정 플래너 - 웹 앱 (일정 글 + 지도)
+
+실행:  streamlit run travel_app.py
+필요:  pip install streamlit folium streamlit-folium
+"""
+import html
+import os
+
+import folium
+import streamlit as st
+from streamlit_folium import st_folium
+
+COLORS = ["#E5484D", "#3E63DD", "#30A46C", "#8E4EC6", "#F76B15", "#12A594", "#D6409F"]
+TIME_ICON = {"오전": "🌅", "점심": "🍚", "오후": "☀️", "저녁": "🌙"}
+
+
+def make_map(days_data: list[dict], only_day: int | None = None):
+    """일정에 들어간 장소를 번호 마커로 찍고, 같은 날 장소는 선으로 잇는다."""
+    selected = [d for d in days_data if only_day is None or d["day"] == only_day]
+    points = [(s["lat"], s["lng"]) for d in selected for s in d["slots"] if s["lat"] is not None]
+    if not points:
+        return None
+
+    center = (sum(p[0] for p in points) / len(points), sum(p[1] for p in points) / len(points))
+    m = folium.Map(location=center, zoom_start=12, control_scale=True)
+    if len(points) > 1:
+        m.fit_bounds(points, padding=(30, 30))
+    else:
+        m.location = center
+        m.options["zoom"] = 15
+
+    for d in selected:
+        color = COLORS[(d["day"] - 1) % len(COLORS)]
+        coords = []
+        number = 0
+        for s in d["slots"]:
+            if s["lat"] is None:
+                continue
+            number += 1
+            coords.append((s["lat"], s["lng"]))
+            popup = (
+                f"<b>{d['day']}일차 {html.escape(s['time'])}</b><br>{html.escape(s['name'])}<br>"
+                f"<small>{html.escape(s['address'])}</small>"
+            )
+            if s["url"]:
+                popup += f"<br><a href='{html.escape(s['url'])}' target='_blank'>카카오맵에서 보기</a>"
+            marker_html = (
+                f"<div style='background:{color};color:white;border-radius:50%;width:26px;height:26px;"
+                f"line-height:26px;text-align:center;font-weight:bold;border:2px solid white;"
+                f"box-shadow:0 1px 4px rgba(0,0,0,.4)'>{number}</div>"
+            )
+            folium.Marker(
+                (s["lat"], s["lng"]),
+                tooltip=f"{d['day']}일차 {number}. {s['name']}",
+                popup=folium.Popup(popup, max_width=260),
+                icon=folium.DivIcon(html=marker_html, icon_size=(26, 26), icon_anchor=(13, 13)),
+            ).add_to(m)
+        if len(coords) > 1:
+            folium.PolyLine(coords, color=color, weight=3, opacity=0.7).add_to(m)
+    return m
+
+
+def show_day(d: dict):
+    left, right = st.columns([2, 3])
+    with left:
+        st.markdown(f"#### {d['day']}일차 · {d['theme']}")
+        if d["error"]:
+            st.error(d["error"])
+        for s in d["slots"]:
+            name = f"[{s['name']}]({s['url']})" if s["url"] else s["name"]
+            st.markdown(f"**{TIME_ICON.get(s['time'], '')} {s['time']}** · {name}")
+            st.caption(f"{s['description']}  \n{s['address']}")
+            if s["lat"] is None:
+                st.caption("⚠️ 좌표를 찾지 못해 지도에는 표시되지 않았습니다.")
+    with right:
+        total = len(d["slots"])
+        matched = sum(1 for s in d["slots"] if s["lat"] is not None)
+        st.caption(f"일정 장소 {total}곳 중 지도에 표시된 곳: {matched}곳")
+        m = make_map([d])
+        if m is None:
+            if total == 0:
+                st.warning("이 날은 일정이 만들어지지 않아 표시할 장소가 없습니다. 위의 에러 문구를 확인하세요.")
+            else:
+                st.warning("일정 장소의 좌표를 찾지 못했습니다. 모델이 쓴 장소 이름이 검색 결과와 달랐을 수 있습니다.")
+        else:
+            st_folium(m, height=460, use_container_width=True, returned_objects=[], key=f"map_day_{d['day']}")
+
+
+def main():
+    st.set_page_config(page_title="여행 일정 플래너", page_icon="🧳", layout="wide")
+    st.title("🧳 여행 일정 플래너")
+    st.caption("LangGraph 오케스트레이터-워커 · 카카오 장소 검색 · 날짜 수만큼 워커가 동시에 일정을 씁니다")
+
+    with st.sidebar:
+        st.header("여행 조건")
+        city = st.text_input("도시", value="부산")
+        days = st.slider("기간 (일)", 1, 7, 2)
+
+        # 키는 환경변수에 있으면 그대로 쓰고, 없을 때만 입력받는다 (화면에 안 보임)
+        for name, label in (("OPENAI_API_KEY", "OpenAI API 키"), ("KAKAO_REST_API_KEY", "카카오 REST API 키")):
+            if not os.environ.get(name):
+                value = st.text_input(label, type="password", key=name)
+                if value:
+                    os.environ[name] = value
+        keys_ok = all(os.environ.get(n) for n in ("OPENAI_API_KEY", "KAKAO_REST_API_KEY"))
+        run = st.button("일정 만들기", type="primary", disabled=not keys_ok or not city.strip())
+        if not keys_ok:
+            st.info("키 두 개를 입력하면 버튼이 켜집니다.")
+
+    if run:
+        from travel_planner_core import run_planner  # 키 설정 후에 불러온다
+
+        with st.spinner(f"{city} {days}일 일정을 만드는 중... (워커 {days}개가 동시에 일하고 있어요)"):
+            try:
+                st.session_state["result"] = run_planner(city.strip(), days)
+                st.session_state["title"] = f"{city.strip()} {days}일"
+            except Exception as e:
+                st.session_state.pop("result", None)
+                st.error(f"일정을 만들지 못했습니다: {e}")
+
+    result = st.session_state.get("result")
+    if not result:
+        st.info("왼쪽에서 도시와 기간을 정하고 '일정 만들기'를 눌러 보세요.")
+        return
+
+    st.success(f"{st.session_state['title']} 일정 완성 · 워커 {len(result)}개가 실행되었습니다")
+    tabs = st.tabs(["전체 지도"] + [f"{d['day']}일차" for d in result])
+    with tabs[0]:
+        m = make_map(result)
+        if m is None:
+            st.info("지도에 표시할 장소가 없습니다.")
+        else:
+            st_folium(m, height=520, use_container_width=True, returned_objects=[], key="map_all")
+            st.caption("색깔은 날짜, 번호는 그날의 방문 순서입니다. 마커를 누르면 카카오맵 링크가 나옵니다.")
+    for tab, d in zip(tabs[1:], result):
+        with tab:
+            show_day(d)
+
+
+main()
